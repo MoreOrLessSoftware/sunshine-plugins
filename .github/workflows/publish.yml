@@ -1,0 +1,77 @@
+# Packs plugins from Sunshine and makes a draft release. Nothing reaches anyone until the draft is published.
+name: Publish plugins
+permissions: {}
+
+on:
+  workflow_dispatch:
+    inputs:
+      plugins:
+        description: 'Plugins to publish, such as "steam playnite", or "all" for every one with a new version'
+        required: true
+      sunshine_ref:
+        description: 'Branch, tag or commit of Sunshine to publish them from'
+        required: true
+        default: mlsoft-custom
+
+concurrency:
+  group: publish
+
+jobs:
+  draft-release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout Sunshine
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: MoreOrLessSoftware/Sunshine
+          ref: ${{ inputs.sunshine_ref }}
+          path: sunshine
+          persist-credentials: false
+
+      - name: Test the packing script
+        shell: pwsh
+        run: Invoke-Pester -Path tests -CI
+
+      # A second draft wouldn't have the first one's plugins, so publishing both would take them back
+      - name: Download the previous release
+        run: |
+          set -euo pipefail
+          drafts=$(gh release list --limit 100 --json tagName,isDraft --jq '.[] | select(.isDraft) | .tagName')
+          if [ -n "$drafts" ]; then
+            echo "::error::Publish or delete the draft release first: $drafts"
+            exit 1
+          fi
+          latest=$(gh release list --limit 100 --json tagName,isLatest --jq '.[] | select(.isLatest) | .tagName')
+          if [ -n "$latest" ]; then
+            gh release download "$latest" --dir previous
+          elif [ -n "$(gh release list --limit 1)" ]; then
+            echo "::error::There are releases, but none is marked as the latest"
+            exit 1
+          fi
+
+      - name: Pack
+        shell: pwsh
+        env:
+          PLUGINS: ${{ inputs.plugins }}
+        run: |
+          $previous = if (Test-Path previous) { 'previous' } else { '' }
+          ./pack.ps1 -Sunshine sunshine -Plugins $env:PLUGINS -Previous $previous -Out out -Notes notes.md
+          Get-Content notes.md >> $env:GITHUB_STEP_SUMMARY
+
+      # Sunshine reads the catalog of the latest release
+      - name: Create the draft release
+        run: |
+          set -euo pipefail
+          tag="$(date -u +%Y.%m.%d)-$GITHUB_RUN_NUMBER"
+          gh release create "$tag" out/* --draft --latest --target "$GITHUB_SHA" --title "Plugins $tag" --notes-file notes.md
